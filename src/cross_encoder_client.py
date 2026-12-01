@@ -14,15 +14,20 @@ graphiti-core 在未注入 cross_encoder 時，預設使用
 本模組提供：
     - PassthroughCrossEncoder: 安全 no-op，永不拋錯（保底，預設）
     - LLMRerankerClient: 用任意 OpenAI 相容 provider 做相關性評分（不依賴 logprobs）
-    - make_bge_reranker(): 本地 BAAI/bge-reranker-v2-m3（lazy import）
+    - LocalBGEReranker / make_bge_reranker(): 本地 BAAI/bge-reranker-v2-m3（用時載入、閒置卸載）
 
 選擇邏輯集中在 graphiti_mcp_server._create_cross_encoder()，依
 CROSS_ENCODER_PROVIDER（llm / bge / none）路由，任何失敗都降級為 Passthrough，
 確保搜尋永不因 reranker 崩潰。
 """
 
+import asyncio
+import gc
+import importlib.util
 import json
 import logging
+import threading
+import time
 from typing import List, Optional, Tuple
 
 from graphiti_core.cross_encoder.client import CrossEncoderClient
@@ -130,20 +135,153 @@ class LLMRerankerClient(CrossEncoderClient):
         return [max(0.0, min(1.0, score_map.get(i, 0.5))) for i in range(len(passages))]
 
 
-def make_bge_reranker() -> Optional[CrossEncoderClient]:
+class LocalBGEReranker(CrossEncoderClient):
     """
-    建立本地 BGE reranker（BAAI/bge-reranker-v2-m3）。
+    本地 BAAI/bge-reranker-v2-m3 重排器，以「不長期佔用記憶體」為前提設計。
 
-    lazy import graphiti-core 的 BGERerankerClient；缺少 sentence-transformers
-    套件（或模型載入失敗）時記錄警告並回傳 None，由呼叫端降級為 Passthrough。
-    首次使用會下載約 1GB 模型。
+    服務長期不重啟，與使用者的開發工作共用整台機器的記憶體，因此：
+        - 首次 rank() 才載入模型；閒置 idle_unload_sec 秒後整個卸載（0 = 常駐）。
+        - 每次推論後釋放 GPU（MPS/CUDA）運算暫存；不釋放的話暫存會隨輸入長度
+          變化累積到數 GB 且不會還給系統。
+        - 以鎖序列化推論，避免多個搜尋同時進來時各自配置暫存而疊加。
+        - max_length 限制單筆 token 數；fp16 僅在 GPU 上啟用（CPU 半精度很慢）。
+    任何載入或推論失敗都回傳原順序（固定分數），不讓搜尋因重排器崩潰。
     """
-    try:
-        from graphiti_core.cross_encoder.bge_reranker_client import BGERerankerClient
 
-        return BGERerankerClient()
-    except Exception as e:
+    MODEL_NAME = "BAAI/bge-reranker-v2-m3"
+    # 載入失敗後的重試冷卻：不冷卻的話每次搜尋都會在鎖內重載、失敗，拖慢所有搜尋。
+    LOAD_RETRY_BACKOFF_SEC = 300
+
+    def __init__(self, max_length: int = 512, fp16: bool = True, idle_unload_sec: int = 600):
+        self.max_length = max_length
+        self.fp16 = fp16
+        self.idle_unload_sec = idle_unload_sec
+        self._model = None
+        self._device: Optional[str] = None
+        self._lock = threading.Lock()
+        self._last_used = 0.0
+        self._timer: Optional[threading.Timer] = None
+        self._load_failed_at: Optional[float] = None
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    @property
+    def available(self) -> bool:
+        """False 代表最近載入失敗、仍在冷卻期，此時重排不會生效。"""
+        failed = self._load_failed_at
+        return failed is None or time.time() - failed >= self.LOAD_RETRY_BACKOFF_SEC
+
+    def _load_locked(self) -> None:
+        import torch
+        from sentence_transformers import CrossEncoder
+
+        if torch.backends.mps.is_available():
+            device = "mps"
+        elif torch.cuda.is_available():
+            device = "cuda"
+        else:
+            device = "cpu"
+        model_kwargs = {}
+        if self.fp16 and device != "cpu":
+            model_kwargs["torch_dtype"] = torch.float16
+        started = time.time()
+        self._model = CrossEncoder(
+            self.MODEL_NAME,
+            device=device,
+            max_length=self.max_length,
+            model_kwargs=model_kwargs,
+        )
+        self._device = device
+        logger.info(
+            f"BGE reranker 已載入（device={device}, fp16={bool(model_kwargs)}, "
+            f"max_length={self.max_length}, {time.time() - started:.1f}s）"
+        )
+
+    def _release_cache(self) -> None:
+        try:
+            import torch
+
+            if self._device == "mps":
+                torch.mps.empty_cache()
+            elif self._device == "cuda":
+                torch.cuda.empty_cache()
+        except Exception as e:  # 釋放失敗不影響結果，但要留下紀錄以便追查記憶體
+            logger.warning(f"BGE reranker 釋放運算暫存失敗: {e}")
+
+    def _unload_locked(self) -> None:
+        if self._model is None:
+            return
+        self._model = None
+        gc.collect()
+        self._release_cache()
+        logger.info("BGE reranker 閒置逾時，已卸載並釋放記憶體")
+
+    def unload(self) -> None:
+        """立即卸載模型（關閉服務或手動釋放時用）。"""
+        with self._lock:
+            self._unload_locked()
+
+    def _maybe_unload(self) -> None:
+        with self._lock:
+            if self._model is not None and time.time() - self._last_used >= self.idle_unload_sec:
+                self._unload_locked()
+
+    def _schedule_unload(self) -> None:
+        if self.idle_unload_sec <= 0:
+            return
+        if self._timer is not None:
+            self._timer.cancel()
+        self._timer = threading.Timer(self.idle_unload_sec, self._maybe_unload)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _predict(self, pairs: List[List[str]]) -> List[float]:
+        with self._lock:
+            if self._model is None:
+                if not self.available:
+                    raise RuntimeError("BGE 模型最近載入失敗，冷卻期內不重試")
+                try:
+                    self._load_locked()
+                except Exception:
+                    self._load_failed_at = time.time()
+                    raise
+                self._load_failed_at = None
+            try:
+                scores = self._model.predict(pairs)
+            finally:
+                self._release_cache()
+                self._last_used = time.time()
+        return [float(x) for x in scores]
+
+    async def rank(self, query: str, passages: List[str]) -> List[Tuple[str, float]]:
+        if not passages:
+            return []
+        pairs = [[query, passage] for passage in passages]
+        loop = asyncio.get_running_loop()
+        try:
+            scores = await loop.run_in_executor(None, self._predict, pairs)
+        except Exception as e:
+            logger.error(f"BGE reranker 推論失敗，本次維持原順序: {e}")
+            return [(passage, 1.0) for passage in passages]
+        finally:
+            self._schedule_unload()
+        return sorted(zip(passages, scores), key=lambda x: x[1], reverse=True)
+
+
+def make_bge_reranker(
+    max_length: int = 512, fp16: bool = True, idle_unload_sec: int = 600
+) -> Optional[CrossEncoderClient]:
+    """
+    建立本地 BGE reranker。只檢查相依套件是否存在，不在此載入模型（首次 rank 才載入）。
+    缺少 sentence-transformers 時回傳 None，由呼叫端降級為 Passthrough。
+    """
+    if importlib.util.find_spec("sentence_transformers") is None:
         logger.warning(
-            f"BGE reranker 不可用（需安裝 sentence-transformers：uv sync --extra reranker）：{e}"
+            "BGE reranker 不可用（需安裝 sentence-transformers：uv sync --extra reranker）"
         )
         return None
+    return LocalBGEReranker(
+        max_length=max_length, fp16=fp16, idle_unload_sec=idle_unload_sec
+    )

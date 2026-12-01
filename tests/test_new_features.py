@@ -346,7 +346,7 @@ class TestCrossEncoderClients:
         # 環境未安裝 sentence-transformers 時應回 None（降級），不拋錯
         from src.cross_encoder_client import make_bge_reranker
         result = make_bge_reranker()
-        assert result is None or result.__class__.__name__ == "BGERerankerClient"
+        assert result is None or result.__class__.__name__ == "LocalBGEReranker"
 
 
 class TestCrossEncoderConfig:

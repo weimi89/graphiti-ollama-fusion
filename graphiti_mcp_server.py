@@ -328,7 +328,7 @@ async def initialize_graphiti() -> Graphiti:
                 password=app_config.neo4j.password,
                 llm_client=llm_client,
                 embedder=embedder,
-                cross_encoder=_create_cross_encoder(),
+                cross_encoder=_get_cross_encoder(),
                 max_coroutines=max_coroutines,
             )
 
@@ -429,7 +429,11 @@ def _create_cross_encoder():
 
     try:
         if provider == "bge":
-            client = make_bge_reranker()
+            client = make_bge_reranker(
+                max_length=ce_cfg.bge_max_length,
+                fp16=ce_cfg.bge_fp16,
+                idle_unload_sec=ce_cfg.bge_idle_unload_sec,
+            )
             if client is not None:
                 glog.info("Cross-encoder: 使用本地 BGE reranker (BAAI/bge-reranker-v2-m3)")
                 return client
@@ -662,28 +666,34 @@ def _apply_importance_boost(items: list) -> list:
     return [item for _, item in indexed]
 
 
-# post-retrieval 重排器快取（單例，避免每次搜尋重建 BGE 模型）
-_search_reranker_cache: dict = {"client": None, "provider": None}
+# cross-encoder 單例：Graphiti 本體與 post-retrieval 重排必須共用同一個實例，
+# 各自建立會把 BGE 模型載入兩份（每份 1–2GB）。依 provider 快取，provider 變更時重建。
+_cross_encoder_cache: dict = {"client": None, "provider": None}
+
+
+def _get_cross_encoder():
+    """取得共用的 cross-encoder 實例（含 Passthrough）。"""
+    ce_cfg = getattr(app_config, "cross_encoder", None)
+    provider = getattr(ce_cfg, "provider", "none") if ce_cfg else "none"
+    if _cross_encoder_cache["client"] is None or _cross_encoder_cache["provider"] != provider:
+        _cross_encoder_cache["client"] = _create_cross_encoder()
+        _cross_encoder_cache["provider"] = provider
+    return _cross_encoder_cache["client"]
 
 
 def _get_search_reranker():
-    """取得快取的 post-rerank cross-encoder。
-
-    複用 _create_cross_encoder() 的路由（依 cross_encoder.provider）。provider=none
-    或建立出 Passthrough（no-op）時回 None，代表不重排。BGE/LLM 客戶端快取為單例。
-    """
+    """取得 post-rerank 用的重排器；provider=none 或為 Passthrough 時回 None（不重排）。"""
     ce_cfg = getattr(app_config, "cross_encoder", None)
     provider = getattr(ce_cfg, "provider", "none") if ce_cfg else "none"
     if provider == "none":
         return None
-    if _search_reranker_cache["provider"] != provider:
-        client = _create_cross_encoder()
-        # Passthrough 等同不重排，直接視為無重排器
-        if isinstance(client, PassthroughCrossEncoder):
-            client = None
-        _search_reranker_cache["client"] = client
-        _search_reranker_cache["provider"] = provider
-    return _search_reranker_cache["client"]
+    client = _get_cross_encoder()
+    if isinstance(client, PassthroughCrossEncoder):
+        return None
+    # 本地模型載入失敗冷卻中：視同未啟用，搜尋直接走 RRF 原序
+    if not getattr(client, "available", True):
+        return None
+    return client
 
 
 def _rerank_passage(item: Any, kind: str) -> str:

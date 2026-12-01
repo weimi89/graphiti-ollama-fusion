@@ -247,6 +247,11 @@ class CrossEncoderConfig:
             重排（needs provider=bge/llm）。實測 BGE post-rerank 使 node
             recall@10 0.808→0.949、MRR 0.460→0.819（+78%）；LLM 重排則有害，
             故建議搭配 provider="bge"。reranker 不可用時自動退回 RRF（no-op）。
+        bge_max_length: BGE 單筆 (query, passage) 的 token 上限。模型原生可到 8194，
+            不設上限時長文會讓每次重排的運算暫存暴增。
+        bge_fp16: BGE 以半精度載入（權重約 2.2GB → 1.1GB）。
+        bge_idle_unload_sec: BGE 閒置多少秒後整個卸載、把記憶體還給系統（0 = 常駐不卸載）。
+            服務長期不重啟，常駐會一直佔著工作所需的記憶體；卸載後下次搜尋重新載入約數秒。
     """
 
     provider: str = "none"
@@ -256,6 +261,9 @@ class CrossEncoderConfig:
     top_n: int = 10
     min_score: float = 0.0
     rerank_search: bool = True
+    bge_max_length: int = 512
+    bge_fp16: bool = True
+    bge_idle_unload_sec: int = 600
 
     def validate(self) -> bool:
         """驗證配置是否有效。"""
@@ -264,6 +272,12 @@ class CrossEncoderConfig:
     def get_errors(self) -> list[str]:
         """返回配置中的具體錯誤列表。"""
         errors = []
+        if self.bge_max_length <= 0:
+            errors.append(f"cross_encoder.bge_max_length 必須 > 0: {self.bge_max_length}")
+        if self.bge_idle_unload_sec < 0:
+            errors.append(
+                f"cross_encoder.bge_idle_unload_sec 不可為負: {self.bge_idle_unload_sec}"
+            )
         if self.provider not in ("none", "llm", "bge"):
             errors.append(
                 f"cross_encoder.provider 不支援: {self.provider}（支援：none, llm, bge）"
@@ -849,6 +863,9 @@ class GraphitiConfig:
                     "api_key": "***",
                     "top_n": self.cross_encoder.top_n,
                     "min_score": self.cross_encoder.min_score,
+                    "bge_max_length": self.cross_encoder.bge_max_length,
+                    "bge_fp16": self.cross_encoder.bge_fp16,
+                    "bge_idle_unload_sec": self.cross_encoder.bge_idle_unload_sec,
                 },
                 "ollama": {
                     "model": self.ollama.model,
@@ -1185,6 +1202,16 @@ def _load_graphiti_settings(config: GraphitiConfig) -> None:
     if os.getenv("RERANK_SEARCH"):
         config.cross_encoder.rerank_search = os.getenv("RERANK_SEARCH").lower() in (
             "1", "true", "yes", "on",
+        )
+    if os.getenv("CROSS_ENCODER_BGE_MAX_LENGTH"):
+        config.cross_encoder.bge_max_length = int(os.getenv("CROSS_ENCODER_BGE_MAX_LENGTH"))
+    if os.getenv("CROSS_ENCODER_BGE_FP16"):
+        config.cross_encoder.bge_fp16 = os.getenv("CROSS_ENCODER_BGE_FP16").lower() in (
+            "1", "true", "yes", "on",
+        )
+    if os.getenv("CROSS_ENCODER_BGE_IDLE_UNLOAD_SEC"):
+        config.cross_encoder.bge_idle_unload_sec = int(
+            os.getenv("CROSS_ENCODER_BGE_IDLE_UNLOAD_SEC")
         )
 
 
